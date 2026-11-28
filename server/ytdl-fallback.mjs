@@ -1,7 +1,8 @@
 // Optional second engine for the same YouTube video selected by youtubei.js.
 // Uses @distube/ytdl-core 5.x. Optional private account authentication; no other catalog or DRM bypass.
 // The module is imported lazily because its player discovery can be CPU-intensive.
-import { once } from 'node:events';
+import { readWithDeadline, writeAudioChunk } from './stream-io.mjs';
+import { isAccessChallenge } from './ytdlp-resolver.mjs';
 import { contentDisposition } from './download.mjs';
 import { youtubeCookie, authStatus } from './audio-auth.mjs';
 
@@ -42,10 +43,10 @@ export async function fallbackAudio({id,req,res,range,probe,download=false,downl
   let info;
   try {
     // Same watch ID, preserving the song chosen from YouTube.js search.
-    info=await client.getInfo('https://www.youtube.com/watch?v='+id,{signal});
+    info=await readWithDeadline(()=>client.getInfo('https://www.youtube.com/watch?v='+id,{signal}),signal,20000);
   } catch(e) {
     const detail=String(e?.message||e).slice(0,140);
-    if (/confirm you.?re not a bot|sign.?in.*bot|LOGIN_REQUIRED|SignInConfirmNotBot/i.test(detail)) {
+    if (isAccessChallenge(e)) {
       throw upstreamError('youtube_bot_challenge',
         'YouTube meminta verifikasi anti-bot dari IP server. Audio tidak tersedia tanpa sesi yang diizinkan.',detail);
     }
@@ -83,13 +84,7 @@ export async function fallbackAudio({id,req,res,range,probe,download=false,downl
       signal:controller.signal, chunkSize:384*1024, highWaterMark:64*1024
     });
     const iterator=stream[Symbol.asyncIterator]();
-    let firstTimer, first;
-    try {
-      first=await Promise.race([
-        iterator.next(),
-        new Promise((_,reject)=>{firstTimer=setTimeout(()=>reject(upstreamError('alternate_timeout','Alternatif tidak mengirimkan audio tepat waktu.')),18_000);})
-      ]);
-    } finally {clearTimeout(firstTimer);}
+    const first=await readWithDeadline(()=>iterator.next(),controller.signal,18000);
     if(first.done || !first.value?.length) {
       throw upstreamError('alternate_empty','Alternatif tidak menghasilkan byte audio.');
     }
@@ -130,18 +125,21 @@ export async function fallbackAudio({id,req,res,range,probe,download=false,downl
     async function writeChunk(chunk) {
       if (!chunk?.length||res.destroyed)return;
       count+=chunk.length;
-      if(!res.write(chunk)) await Promise.race([once(res,'drain'),once(res,'close')]);
+      if(headers['Content-Length'] && count>Number(headers['Content-Length']))throw upstreamError('alternate_oversized','Alternatif mengirim terlalu banyak byte.');
+      await writeAudioChunk(res,chunk,controller.signal);
     }
     await writeChunk(first.value);
-    for await(const chunk of iterator){
-      if(res.destroyed||signal?.aborted)break;
-      await writeChunk(chunk);
+    for(;;){
+      const next=await readWithDeadline(()=>iterator.next(),controller.signal);
+      if(next.done)break;
+      await writeChunk(next.value);
     }
     if(!res.destroyed && !signal?.aborted) {
       if(headers['Content-Length'] && count!==Number(headers['Content-Length']))
         throw upstreamError('alternate_truncated','Audio alternatif terputus sebelum selesai.');
       res.end();
     }
+    if(res.destroyed||controller.signal.aborted)throw upstreamError('client_disconnected','Audio client disconnected.');
     return {ok:true,engine:'@distube/ytdl-core',bytes:count};
   } catch(e) {
     if(!res.headersSent && e.code)throw e;
