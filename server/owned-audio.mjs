@@ -4,6 +4,7 @@ import {createReadStream} from 'node:fs';
 import path from 'node:path';
 import {pipeline} from 'node:stream/promises';
 import {Readable} from 'node:stream';
+import {readWithDeadline, expectedAudioLength} from './stream-io.mjs';
 import {parseByteRange} from './ytdl-fallback.mjs';
 import {contentDisposition} from './download.mjs';
 const types={'.m4a':'audio/mp4','.mp3':'audio/mpeg','.ogg':'audio/ogg','.webm':'audio/webm','.flac':'audio/flac','.aac':'audio/aac'};
@@ -58,6 +59,10 @@ export async function relayOwnedAudio(req,res,id,q,{folder=root,base=origin,secr
     upstream=await fetcher(url,{method:'GET',redirect:'error',signal:abort.signal,
       headers:{...(range?{Range:range}:{}),...(secret?{Authorization:'Bearer '+secret}:{}),'Accept-Encoding':'identity'}});
     if(upstream.status===404)return false;
+    if(upstream.status===416 && range && !probe){
+      const cr=upstream.headers.get('content-range')||'';
+      if(/^bytes \*\/\d+$/.test(cr)){res.writeHead(416,{'Content-Range':cr,'Cache-Control':'no-store'});res.end();return true;}
+    }
     if(![200,206].includes(upstream.status)||!upstream.body)throw Error('origin status '+upstream.status);
     const mime=mimeType(upstream.headers.get('content-type'));
     if(!mime)throw Error('origin did not return supported audio');
@@ -70,17 +75,29 @@ export async function relayOwnedAudio(req,res,id,q,{folder=root,base=origin,secr
       length=String(r.end-r.start+1);
     }else if(upstream.status!==200)throw Error('unexpected partial origin response');
     reader=upstream.body.getReader();
-    const first=await reader.read();
+    const first=await readWithDeadline(()=>reader.read(),abort.signal);
     clearTimeout(timer);
     if(first.done||!first.value?.byteLength)throw Error('empty audio');
     if(probe){json(res,200,{ok:true,engine:'owned-origin',mime,firstBytes:first.value.byteLength,rangeSupported:true},head);return true;}
-    const headers={'Content-Type':mime,'Accept-Ranges':'bytes','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
+    const headers={'Content-Type':mime,'Accept-Ranges':range||upstream.headers.get('accept-ranges')==='bytes'?'bytes':'none','Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
     if(length!==null&&/^\d+$/.test(length))headers['Content-Length']=length;
     if(range)headers['Content-Range']=cr;
     if(download)headers['Content-Disposition']=contentDisposition(q.get('title')||id,id,mime);
     res.writeHead(upstream.status,headers);
     if(head){res.end();return true;}
-    await pipeline(Readable.from((async function*(){yield first.value;for(;;){const n=await reader.read();if(n.done)break;yield n.value;}})()),res);
+    const expected=expectedAudioLength(upstream.headers);
+    await pipeline(Readable.from((async function*(){
+      let count=0, chunk=first.value;
+      for(;;){
+        count+=chunk.byteLength;
+        if(expected!==null&&count>expected)throw Error('origin response too large');
+        yield chunk;
+        const n=await readWithDeadline(()=>reader.read(),abort.signal);
+        if(n.done)break;
+        chunk=n.value;
+      }
+      if(expected!==null&&count!==expected)throw Error('origin response truncated');
+    })()),res,{signal:abort.signal});
     return true;
   }catch(e){
     if(!res.headersSent&&!res.destroyed)json(res,502,{ok:false,code:'owned_origin_failed',message:'Configured media origin could not deliver valid audio.'},head);
