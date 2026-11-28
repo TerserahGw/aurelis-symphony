@@ -2,7 +2,7 @@
 // Optional private account authentication; no DRM bypass, CAPTCHA solving, or arbitrary URL proxy.
 // Status and diagnostics use HTTP 424 (Failed Dependency) to distinguish an
 // unavailable upstream format from an origin crash / reverse-proxy HTTP 502.
-import { once } from 'node:events';
+import { readWithDeadline, writeAudioChunk, expectedAudioLength } from './stream-io.mjs';
 import { Script } from 'node:vm';
 import { Innertube, Platform } from 'youtubei.js';
 import { fallbackAudio, parseByteRange } from './ytdl-fallback.mjs';
@@ -40,12 +40,17 @@ if (DECIPHER_ENABLED) {
 export function allowedMediaHost(raw) {
   try {
     const url = new URL(raw);
-    return url.protocol === 'https:' &&
+    return url.protocol === 'https:' && !url.username && !url.password && !url.port &&
       (url.hostname === 'googlevideo.com' || url.hostname.endsWith('.googlevideo.com'));
   } catch { return false; }
 }
 export function validSingleRange(range) {
-  return !range || /^bytes=(?:\d+-\d*|-\d+)$/.test(range);
+  if(!range)return true;
+  if(typeof range!=='string')return false;
+  const m=/^bytes=(\d*)-(\d*)$/.exec(range);
+  if(!m||(!m[1]&&!m[2]))return false;
+  if(!m[1])return Number.isSafeInteger(Number(m[2]))&&Number(m[2])>0;
+  return Number.isSafeInteger(Number(m[1]))&&(!m[2]||(Number.isSafeInteger(Number(m[2]))&&Number(m[2])>=Number(m[1])));
 }
 function makeError(code, message, detail) {
   const error = new Error(message);
@@ -193,7 +198,7 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
   const id = pathId(pathname);
   if (!VIDEO_ID.test(id)) return json(res,400,{ok:false,code:'invalid_id',message:'ID lagu tidak valid.'});
   if (!validSingleRange(req.headers.range)) return json(res,416,{ok:false,code:'invalid_range',message:'Range audio harus tunggal.'});
-  if (active>=MAX_STREAMS) return json(res,429,{ok:false,code:'busy',message:'Sumber audio sedang sibuk, coba lagi.'});
+  if (active>=MAX_STREAMS) { res.setHeader('Retry-After','3'); return json(res,429,{ok:false,code:'busy',message:'Sumber audio sedang sibuk, coba lagi.',retryable:true}); }
   const probe = searchParams.get('probe')==='1';
   const download = !probe && searchParams.get('download')==='1';
   const downloadTitle = String(searchParams.get('title')||'').slice(0,130);
@@ -210,26 +215,26 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
       res.setHeader('Retry-After',String(Math.ceil((upstreamCooldownUntil-Date.now())/1000)));
       return json(res,503,{ok:false,code:'youtube_cooldown',message:'YouTube recently required bot verification. No authorized audio source is configured for this track.',retryable:true});
     }
-    let format = await formatFor(id);
+    let format = await readWithDeadline(()=>formatFor(id),abort.signal,55000);
     // Stale signed format URLs are refreshed once. No attestation bypass.
     for (let attempt=0; attempt<2; attempt++) {
       response = await upstreamFetch(format.url,range,abort.signal);
       if (![403,410].includes(response.status) || attempt===1) break;
       await response.body?.cancel();
       formatCache.delete(id);
-      format = await formatFor(id,true);
+      format = await readWithDeadline(()=>formatFor(id,true),abort.signal,55000);
+    }
+    if(response.status===416 && req.headers.range && !probe){
+      const cr=response.headers.get('content-range')||'';
+      if(/^bytes \*\/\d+$/.test(cr)){
+        res.writeHead(416,{'Content-Range':cr,'Cache-Control':'no-store'});return res.end();
+      }
     }
     const mime = inspect(response,range);
     reader = response.body.getReader();
     // Read first bytes *before* writing HTTP headers. This prevents Cloudflare
     // receiving a 206 with an empty/truncated body if upstream fails immediately.
-    let first, firstTimer;
-    try {
-      first = await Promise.race([
-        reader.read(),
-        new Promise((_,reject)=>{ firstTimer=setTimeout(()=>reject(makeError('first_byte_timeout','Sumber audio tidak mengirim byte pertama.')),12_000); })
-      ]);
-    } finally { clearTimeout(firstTimer); }
+    const first = await readWithDeadline(()=>reader.read(),abort.signal,12000);
     if (first.done || !first.value?.byteLength) {
       throw makeError('empty_stream','Sumber audio tidak menghasilkan data.');
     }
@@ -246,9 +251,9 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
       'X-Content-Type-Options':'nosniff'
     };
     const cr = response.headers.get('content-range');
-    const cl = response.headers.get('content-length');
+    const cl = expectedAudioLength(response.headers);
     if (response.status===206 && cr) out['Content-Range']=cr;
-    if (cl && /^\d+$/.test(cl)) out['Content-Length']=cl;
+    if (cl!==null) out['Content-Length']=String(cl);
     if(download)out['Content-Disposition']=contentDisposition(downloadTitle,id,mime);
     // A full download requested without Range must be a 200 response, not a
     // misleading 206 partial response from the upstream bytes=0- request.
@@ -262,9 +267,10 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
     while (!disposed) {
       if (chunk?.byteLength) {
         bytes+=chunk.byteLength;
-        if (!res.write(chunk)) await Promise.race([once(res,'drain'),once(res,'close')]);
+        if (cl!==null && bytes>cl) throw makeError('oversized_upstream','Sumber mengirim terlalu banyak byte.');
+        await writeAudioChunk(res,chunk,abort.signal);
       }
-      const next = await reader.read();
+      const next = await readWithDeadline(()=>reader.read(),abort.signal);
       if (next.done) break;
       chunk = next.value;
     }
@@ -277,6 +283,7 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
     }
   } catch (primaryError) {
     let e=primaryError;
+    if(disposed || res.destroyed || abort.signal.aborted)return;
     // Release rejected primary response before the alternative opens another connection.
     if (!started) {
       if (reader) { await reader.cancel().catch(()=>{}); reader=undefined; }
@@ -285,7 +292,7 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
     }
     // Fall back only before any HTTP header or bytes were emitted. Both engines
     // use the exact YouTube video ID chosen by the user (no replacement song).
-    if (ALTERNATE_ENABLED && primaryError.code!=='youtube_access_required' && !res.headersSent && !disposed && !abort.signal.aborted) {
+    if (ALTERNATE_ENABLED && !['youtube_access_required','youtube_bot_challenge','source_denied'].includes(primaryError.code) && !isAccessChallenge(primaryError) && !res.headersSent && !disposed && !abort.signal.aborted) {
       try {
         const alternate=await fallbackAudio({id,req,res,range,probe,download,downloadTitle,signal:abort.signal});
         stats.ok++;
@@ -303,9 +310,10 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
     }
     stats.failed++;
     stats.lastError=e.code || 'audio_error';
+    if(!started && ['range_mismatch','range_invalid','empty_stream','stream_idle_timeout','source_denied','truncated_upstream'].includes(primaryError.code))formatCache.delete(id);
     if(['youtube_bot_challenge','youtube_access_required'].includes(stats.lastError))upstreamCooldownUntil=Date.now()+60000;
     stats.lastAt=new Date().toISOString();
-    console.warn('[aurelis-audio]',id,stats.lastError,redact(e),authStatus().enabled?'':(e.detail || ''));
+    console.warn('[aurelis-audio]',id,stats.lastError,redact(e),authStatus().enabled?'':(e.detail ? redact(e.detail) : ''));
     if (!res.headersSent) json(res,424,{ok:false,code:stats.lastError,
       message:e?.message?.startsWith('Sumber') || e?.message?.startsWith('YouTube') || e?.message?.startsWith('Alternatif')
         || e?.message?.startsWith('Engine') || e?.message?.startsWith('Modul')
@@ -313,7 +321,7 @@ export async function relayAudio(req, res, pathname, searchParams = new URLSearc
       primaryCode:primaryError.code||'primary_unavailable',
       fallbackCode:e===primaryError?null:(e.code||'fallback_unavailable'),
       enginesConfigured:['youtubei.js',...(ytdlpEnabled&&!authStatus().enabled?['yt-dlp']:[]),...(newpipeEnabled&&!authStatus().enabled?['NewPipeExtractor']:[]),...(ALTERNATE_ENABLED?['@distube/ytdl-core']:[])],
-      retryable:true});
+      retryable:!['youtube_bot_challenge','youtube_access_required','source_denied'].includes(stats.lastError)});
     else { if (!res.destroyed) res.destroy(); }
   } finally {
     active--;
