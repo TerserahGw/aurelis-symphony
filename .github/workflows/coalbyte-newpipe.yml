@@ -1,0 +1,45 @@
+name: CoalByte portable NewPipe runtime
+on:
+  workflow_dispatch:
+  push:
+    branches: [deploy/coalbyte-newpipe]
+    paths: ['.github/workflows/coalbyte-newpipe.yml']
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Build existing Aurelis NewPipe CLI
+        run: |
+          mkdir -p /tmp/newpipe-build/src/main/java/dev/aurelis
+          cp scripts/newpipe-audio/{build.gradle,settings.gradle} /tmp/newpipe-build/
+          cp src/main/java/dev/aurelis/{NewPipeBridge,Json,NewPipeAudioCli}.java /tmp/newpipe-build/src/main/java/dev/aurelis/
+          cd /tmp/newpipe-build
+          gradle --no-daemon installDist
+      - name: Assemble portable Linux x64 bundle
+        run: |
+          mkdir -p /tmp/coalbyte-bundle/java /tmp/coalbyte-bundle/newpipe
+          cp -a /tmp/newpipe-build/build/install/aurelis-newpipe-audio/lib /tmp/coalbyte-bundle/newpipe/
+          curl -fsSL --retry 2 'https://api.adoptium.net/v3/assets/latest/17/hotspot?architecture=x64&image_type=jre&os=linux&vendor=eclipse' -o /tmp/temurin.json
+          url=$(jq -er '.[0].binary.package.link' /tmp/temurin.json)
+          checksum=$(jq -er '.[0].binary.package.checksum' /tmp/temurin.json)
+          curl -fsSL --retry 2 "$url" -o /tmp/temurin.tar.gz
+          echo "$checksum  /tmp/temurin.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/temurin.tar.gz --strip-components=1 -C /tmp/coalbyte-bundle/java
+          /tmp/coalbyte-bundle/java/bin/java -version
+          tar -czf "$GITHUB_WORKSPACE/coalbyte-newpipe-linux-x64.tar.gz" -C /tmp/coalbyte-bundle java newpipe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coalbyte-newpipe-linux-x64
+          path: coalbyte-newpipe-linux-x64.tar.gz
+          retention-days: 7
